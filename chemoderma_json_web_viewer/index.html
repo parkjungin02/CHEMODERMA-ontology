@@ -1,0 +1,219 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>ChemoDERMA Ontology Viewer (JSON)</title>
+  <style>
+    body { font-family: system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, "Apple SD Gothic Neo", "Noto Sans KR", sans-serif; margin: 0; }
+    header { padding: 14px 18px; border-bottom: 1px solid #e5e7eb; }
+    main { display: grid; grid-template-columns: 420px 1fr; height: calc(100vh - 56px); }
+    #left { border-right: 1px solid #e5e7eb; overflow: auto; padding: 12px; }
+    #right { overflow: auto; padding: 16px 18px; }
+    .search { display:flex; gap:8px; margin-bottom: 10px; }
+    input[type="search"]{ width:100%; padding:10px 12px; border:1px solid #d1d5db; border-radius:10px; }
+    .pill { display:inline-block; padding: 4px 10px; border:1px solid #e5e7eb; border-radius:999px; font-size:12px; color:#374151; }
+    ul { list-style:none; padding-left: 14px; margin: 6px 0; }
+    li { margin: 4px 0; }
+    .node { display:flex; align-items:center; gap:8px; padding: 6px 8px; border-radius:10px; cursor:pointer; }
+    .node:hover { background:#f9fafb; }
+    .caret { width: 18px; text-align:center; user-select:none; color:#6b7280; }
+    .label { flex:1; }
+    .type { font-size: 12px; color:#6b7280; }
+    .selected { background:#eef2ff; }
+    .muted { color:#6b7280; }
+    .kv { display:grid; grid-template-columns: 160px 1fr; gap:10px; padding:10px 0; border-bottom:1px solid #f3f4f6; }
+    .k { font-weight:600; color:#111827; }
+    .v { white-space: pre-wrap; color:#111827; }
+    .hint { color:#6b7280; font-size: 13px; margin-top: 8px; }
+  </style>
+</head>
+<body>
+  <header>
+    <div style="display:flex; align-items:center; justify-content:space-between; gap:12px;">
+      <div>
+        <div style="font-weight:700;">ChemoDERMA ontology</div>
+        <div class="hint">트리에서 노드를 클릭하면, 오른쪽에서 상세(incidence/TTI/management/drug examples)를 확인할 수 있음.</div>
+      </div>
+      <span class="pill">JSON-only · static</span>
+    </div>
+  </header>
+  <main>
+    <section id="left">
+      <div class="search">
+        <input id="q" type="search" placeholder="Phenotype 검색 (예: xerosis, rash, pruritus)"/>
+      </div>
+      <div id="tree"></div>
+      <div class="hint muted">팁: 이 폴더에서 <code>python -m http.server 8000</code> 실행 후 브라우저에서 <code>http://localhost:8000</code> 접속.</div>
+    </section>
+    <section id="right">
+      <div id="detail" class="muted">왼쪽에서 phenotype를 클릭해 상세 정보를 확인.</div>
+    </section>
+  </main>
+
+<script>
+const state = { selectedId: null, tree: null, flat: null };
+
+function el(tag, attrs={}, ...children){
+  const e=document.createElement(tag);
+  Object.entries(attrs).forEach(([k,v])=>{
+    if(k==="class") e.className=v;
+    else if(k.startsWith("on") && typeof v==="function") e.addEventListener(k.slice(2).toLowerCase(), v);
+    else e.setAttribute(k,v);
+  });
+  children.flat().forEach(c=>{
+    if(c===null || c===undefined) return;
+    if(typeof c==="string") e.appendChild(document.createTextNode(c));
+    else e.appendChild(c);
+  });
+  return e;
+}
+
+function renderDetail(node){
+  const d=document.getElementById("detail");
+  d.innerHTML="";
+  if(!node){ d.textContent=""; return; }
+
+  const title = el("div", {}, 
+    el("div", {style:"font-weight:800; font-size:18px; margin-bottom:6px;"}, node.name),
+    el("div", {class:"pill"}, node.type)
+  );
+  d.appendChild(title);
+
+  const rows = [];
+  if(node.type==="phenotype"){
+    rows.push(["Therapy class", node._therapy]);
+    rows.push(["Drug subclass", node._subclass]);
+    if(node.cut_id) rows.push(["CUT ID", node.cut_id]);
+    if(node.incidence) rows.push(["Incidence", node.incidence]);
+    if(node.tti) rows.push(["TTI (Time to Onset)", node.tti]);
+    if(node.management_prevention) rows.push(["Management & Prevention", node.management_prevention]);
+    if(node.drug_examples_raw) rows.push(["Drug examples (raw)", node.drug_examples_raw]);
+    if(node.drug_examples && node.drug_examples.length) rows.push(["Drug examples (parsed)", node.drug_examples.join(", ")]);
+  } else if(node.type==="drug_subclass"){
+    rows.push(["Therapy class", node._therapy]);
+    rows.push(["Phenotype count", String(node.children?.length || 0)]);
+  } else if(node.type==="therapy_class"){
+    rows.push(["Subclass count", String(node.children?.length || 0)]);
+  }
+
+  rows.forEach(([k,v])=>{
+    d.appendChild(el("div", {class:"kv"},
+      el("div", {class:"k"}, k),
+      el("div", {class:"v"}, v ?? "")
+    ));
+  });
+}
+
+function makeNodeRow(node, hasChildren){
+  const caret = hasChildren ? "▸" : "•";
+  const row = el("div", {
+    class: "node" + (state.selectedId===node.id ? " selected":""),
+    onclick: (evt)=>{
+      evt.stopPropagation();
+      // select
+      state.selectedId = node.id;
+      document.querySelectorAll(".node.selected").forEach(x=>x.classList.remove("selected"));
+      row.classList.add("selected");
+
+      // toggle children if any
+      if(hasChildren){
+        const ul = row.parentElement.querySelector(":scope > ul");
+        const isHidden = ul && ul.style.display==="none";
+        if(ul) ul.style.display = isHidden ? "" : "none";
+        row.querySelector(".caret").textContent = isHidden ? "▾" : "▸";
+      }
+
+      // detail
+      renderDetail(node);
+    }
+  },
+    el("div", {class:"caret"}, caret),
+    el("div", {class:"label"}, node.name),
+    el("div", {class:"type"}, node.type.replace("_"," "))
+  );
+  return row;
+}
+
+function renderTree(container, tree){
+  container.innerHTML="";
+  function walk(node){
+    const li = el("li");
+    const hasChildren = node.children && node.children.length;
+    const row = makeNodeRow(node, hasChildren);
+    li.appendChild(row);
+    if(hasChildren){
+      const ul = el("ul", {style:"display:none;"});
+      node.children.forEach(ch=> ul.appendChild(walk(ch)));
+      li.appendChild(ul);
+    }
+    return li;
+  }
+  const ul = el("ul");
+  // render children of root, root itself is implicit
+  tree.children.forEach(ch=> ul.appendChild(walk(ch)));
+  container.appendChild(ul);
+}
+
+function enrichTree(tree){
+  // annotate phenotype nodes with their path context (therapy/subclass) for detail panel
+  tree.children.forEach(t=>{
+    t._therapy=t.name;
+    t.children.forEach(sc=>{
+      sc._therapy=t.name;
+      sc._subclass=sc.name;
+      sc.children.forEach(p=>{
+        p._therapy=t.name;
+        p._subclass=sc.name;
+      });
+    });
+  });
+}
+
+function applySearch(q){
+  q=(q||"").trim().toLowerCase();
+  const treeDiv=document.getElementById("tree");
+  if(!q){
+    renderTree(treeDiv, state.tree);
+    return;
+  }
+  const matches = (state.flat||[]).filter(r => (r.phenotype||"").toLowerCase().includes(q));
+  treeDiv.innerHTML="";
+  treeDiv.appendChild(el("div", {class:"hint"}, `${matches.length} matches`));
+  const ul=el("ul");
+  matches.slice(0,200).forEach((r,idx)=>{
+    const node = {
+      id: `match:${idx}`,
+      name: r.phenotype,
+      type: "phenotype",
+      _therapy: r.therapy_class,
+      _subclass: r.drug_subclass,
+      cut_id: r.cut_id,
+      incidence: r.incidence,
+      tti: r.tti,
+      management_prevention: r.management_prevention,
+      drug_examples_raw: (r.drug_examples_raw||null),
+      drug_examples: (r.drug_examples||[])
+    };
+    const li=el("li");
+    li.appendChild(makeNodeRow(node, false));
+    ul.appendChild(li);
+  });
+  treeDiv.appendChild(ul);
+}
+
+async function init(){
+  const [tree, flat] = await Promise.all([
+    fetch("./chemoderma_tree.json").then(r=>r.json()),
+    fetch("./chemoderma_flat.json").then(r=>r.json())
+  ]);
+  state.tree=tree;
+  state.flat=flat;
+  enrichTree(state.tree);
+  renderTree(document.getElementById("tree"), state.tree);
+  document.getElementById("q").addEventListener("input", (e)=>applySearch(e.target.value));
+}
+init();
+</script>
+</body>
+</html>
